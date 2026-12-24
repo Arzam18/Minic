@@ -1,0 +1,117 @@
+name: Build Minic Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Source/**"
+      - "Tools/build/buildAndroid.sh"
+      - "Tools/build/buildFathomAndroid.sh"
+      - "Tools/build/common"
+      - "Tools/build/objects.mk"
+      - "Makefile"
+      - ".gitmodules"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-arm64-neon:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Minic source
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Checkout only the required Fathom submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The repository records Fathom with an SSH URL; rewrite it to public HTTPS.
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init Fathom
+          test -f Fathom/src/tbprobe.h
+          test -f Fathom/src/tbprobe.c
+
+      - name: Select Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+
+          if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+            NDK="${ANDROID_NDK_LATEST_HOME}"
+          elif [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
+            NDK="${ANDROID_NDK_HOME}"
+          else
+            NDK="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+          fi
+
+          test -n "${NDK}"
+          TOOLCHAIN="${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "${TOOLCHAIN}/aarch64-linux-android24-clang++"
+          test -x "${TOOLCHAIN}/aarch64-linux-android24-clang"
+          echo "ANDROID_NDK_HOME=${NDK}" >> "${GITHUB_ENV}"
+          echo "Using Android NDK: ${NDK}"
+          "${TOOLCHAIN}/aarch64-linux-android24-clang++" --version
+
+      - name: Download and verify Minic 3 NNUE
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Tourney
+          curl -fL --retry 3 --retry-all-errors \
+            "https://github.com/tryingsomestuff/NNUE-Nets/raw/master/nihilist_nugget.bin" \
+            -o Tourney/nn.bin
+          echo "7f72f8f439ae62d1a9503044043607ab  Tourney/nn.bin" | md5sum --check -
+          test -s Tourney/nn.bin
+          ls -lh Tourney/nn.bin
+
+      - name: Build Minic for Android ARM64 NEON
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./Tools/build/buildAndroid.sh
+          ENGINE="Dist/Minic3/minic_dev_android_arm64"
+          test -s "${ENGINE}"
+          file "${ENGINE}"
+          readelf -h "${ENGINE}" | grep -E 'Class:|Machine:'
+          readelf -h "${ENGINE}" | grep -q 'Machine:.*AArch64'
+
+          # Android should provide Bionic system libraries; the C++ runtime is static.
+          if readelf -d "${ENGINE}" 2>/dev/null | grep -q 'libc++_shared.so'; then
+            echo "Unexpected dependency on libc++_shared.so" >&2
+            exit 1
+          fi
+          if readelf -d "${ENGINE}" 2>/dev/null | grep -q 'libstdc++.so'; then
+            echo "Unexpected dependency on libstdc++.so" >&2
+            exit 1
+          fi
+
+          OBJDUMP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+          test -x "${OBJDUMP}"
+          "${OBJDUMP}" -d "${ENGINE}" > /tmp/minic-android-disassembly.txt
+          if ! grep -Eq '\bfmla\b|\bfmul\b|\bfadd\b' /tmp/minic-android-disassembly.txt; then
+            echo "No expected AArch64 NEON floating-point instructions found." >&2
+            exit 1
+          fi
+          echo "Confirmed AArch64 NEON floating-point instructions."
+
+      - name: Package Android engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          cp "Dist/Minic3/minic_dev_android_arm64" "artifact/minic-android-arm64-neon"
+          chmod +x "artifact/minic-android-arm64-neon"
+          sha256sum artifact/minic-android-arm64-neon > artifact/SHA256SUMS
+          ls -lh artifact
+
+      - name: Upload Android ARM64 NEON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minic-android-arm64-neon
+          path: artifact/*
+          if-no-files-found: error
