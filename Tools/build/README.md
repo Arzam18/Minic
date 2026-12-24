@@ -64,3 +64,9 @@ PID namespace.
 # in another terminal
 > gdb-multiarch -q --nh -ex 'set architecture arm' -ex 'file ./Dist/Minic3/minic_dev_android' -ex 'target remote localhost:1234'
 ```
+
+## Android ARM64
+
+The Android development build targets **AArch64 / ARMv8-A + NEON**, Android API 24, using the Android NDK Clang toolchain. Run `Tools/build/buildAndroid.sh` after setting `ANDROID_NDK_HOME` (or install the NDK under the standard Android SDK path) and making the matching Minic NNUE available at `Tourney/nn.bin`.
+
+The Android build explicitly enables `USE_SIMD_INTRIN`; the AArch64 NEON kernels in `Source/nnue/simd.hpp` are used for NNUE inference. The build links the C++ runtime statically (`-static-libstdc++`) while using Android's Bionic system libraries. Minic's current NNUE kernels do not have an ARM DotProd/SDOT implementation, so this target is a genuine NEON baseline build and is not advertised as a DotProd variant.

@@ -1,41 +1,67 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Android NDK root (r27c is known to work), ~/android unless ANDROID_NDK_HOME is set
-ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$HOME/android}
-ANDROID_NDK_PATH=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/
-if [ ! -x "$ANDROID_NDK_PATH/armv7a-linux-androideabi34-clang++" ]; then
-   echo "Android NDK not found in $ANDROID_NDK_HOME (set ANDROID_NDK_HOME)"
-   exit 1
+# Android ARM64 build for Minic. AArch64 Android guarantees baseline Advanced SIMD/NEON.
+# This deliberately targets ARMv8-A only; it does not require optional DotProd instructions.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+
+if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
+    NDK_ROOT="${ANDROID_NDK_HOME}"
+elif [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+    NDK_ROOT="${ANDROID_NDK_LATEST_HOME}"
+else
+    SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+    NDK_ROOT="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
 fi
 
-export CXX=$ANDROID_NDK_PATH/armv7a-linux-androideabi34-clang++
-export CC=$ANDROID_NDK_PATH/armv7a-linux-androideabi34-clang
+if [[ -z "${NDK_ROOT:-}" || ! -d "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin" ]]; then
+    echo "ERROR: Android NDK not found. Set ANDROID_NDK_HOME." >&2
+    exit 1
+fi
 
-source $(dirname $0)/common
+ANDROID_NDK_PATH="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CXX="${ANDROID_NDK_PATH}/aarch64-linux-android24-clang++"
+export CC="${ANDROID_NDK_PATH}/aarch64-linux-android24-clang"
+
+if [[ ! -x "${CXX}" || ! -x "${CC}" ]]; then
+    echo "ERROR: Android ARM64 API 24 Clang toolchain not found." >&2
+    exit 1
+fi
+
+# Load Minic's current incremental/PCH build system with the NDK compilers.
+source "${SCRIPT_DIR}/common"
 cd_root
 
-FATHOM_PRESENT=0
-if [ -e Fathom/src/tbprobe.h ]; then
-   FATHOM_PRESENT=1
-   echo "found Fathom lib, trying to build"
-   $(dirname $0)/buildFathomAndroid.sh "$@"
-fi
-
-do_title "Building Minic for Android"
-
-# -flto is leading to some bugs ...
-OPT="-Wall -Wno-char-subscripts -Wno-reorder -Wno-missing-braces -Wno-constant-logical-operand $d -DNDEBUG -O3 $STDVERSION $n -Wno-unknown-pragmas -fconstexpr-steps=1000000000"
-#OPT="-s -Wall -Wno-char-subscripts -Wno-reorder -Wno-missing-braces $d -ggdb3 $STDVERSION $n -Wno-unknown-pragmas -fconstexpr-steps=1000000000"
-
 FATHOMLIB=""
-if [ $FATHOM_PRESENT = "1" ]; then
-   lib=fathom_${v}_android.o
-   OPT="$OPT -I$dir/Fathom/src"
-   FATHOMLIB="$dir/Fathom/src/$lib"
+FATHOM_INCLUDE=""
+if [[ -f "${dir}/Fathom/src/tbprobe.h" ]]; then
+    echo "Found Fathom submodule; building its Android ARM64 object."
+    "${SCRIPT_DIR}/buildFathomAndroid.sh"
+    FATHOMLIB="${dir}/Fathom/src/fathom_${v}_android_arm64.o"
+    FATHOM_INCLUDE="-I${dir}/Fathom/src"
+    [[ -s "${FATHOMLIB}" ]]
 fi
 
-exe=${e}_${v}_android
-echo "Building $exe"
-echo $OPT
+do_title "Building Minic for Android ARM64 NEON (API 24)"
 
-minic_build "$buildDir/$exe" "$OPT -ISource -ISource/nnue" "$FATHOMLIB -s -static -static-libgcc -static-libstdc++" || exit 1
+# Minic disables USE_SIMD_INTRIN automatically under __ANDROID__. Enable it explicitly
+# now that the ARM NEON kernels are present again in Source/nnue/simd.hpp.
+# Keep the ISA at ARMv8-A + SIMD; do not add optional ARMv8.2 DotProd requirements.
+OPT="-Wall -Wno-char-subscripts -Wno-reorder -Wno-missing-braces -Wno-constant-logical-operand ${d} -DUSE_SIMD_INTRIN -DNDEBUG -O3 -fno-math-errno ${STDVERSION} ${n} -Wno-unknown-pragmas -fconstexpr-steps=1000000000 -march=armv8-a+simd"
+EXE="${e}_${v}_android_arm64"
+LDFLAGS="${FATHOMLIB} -s -static-libstdc++"
+
+echo "Building ${EXE}"
+echo "Compile flags: ${OPT}"
+echo "Link flags: ${LDFLAGS}"
+
+minic_build "${buildDir}/${EXE}" "${OPT} -ISource -ISource/nnue ${FATHOM_INCLUDE}" "${LDFLAGS}" || {
+    echo "ERROR: Android ARM64 build failed." >&2
+    exit 1
+}
+
+ENGINE="${buildDir}/${EXE}"
+[[ -s "${ENGINE}" ]]
+echo "Built: ${ENGINE}"
+file "${ENGINE}"
+ls -lh "${ENGINE}"
