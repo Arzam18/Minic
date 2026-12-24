@@ -705,7 +705,11 @@ template<Color C> [[nodiscard]] constexpr Square ColorSquarePstHelper(const Squa
 
 FORCE_FINLINE void* std_aligned_alloc([[maybe_unused]] const size_t alignment, const size_t size) {
 #ifdef __ANDROID__
-  return malloc(size);
+  // Android API 24 has posix_memalign even though aligned_alloc is not
+  // available until API 28. Preserve the requested TT alignment on Android.
+  void* ret = nullptr;
+  if (::posix_memalign(&ret, alignment, size) != 0) return nullptr;
+  return ret;
 #elif defined(__EMSCRIPTEN__)
   return malloc(size);
 #elif defined(__APPLE__)
